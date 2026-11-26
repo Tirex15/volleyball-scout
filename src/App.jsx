@@ -1,13 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
 
-const app = null;
-const auth = null;
-const db = null;
-
 const loadLocal = (key, fallback) => {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed !== null && parsed !== undefined) return parsed;
+    }
+    const bak = localStorage.getItem(`${key}_bak`);
+    if (bak) {
+      const parsedBak = JSON.parse(bak);
+      if (parsedBak !== null && parsedBak !== undefined) return parsedBak;
+    }
+    return fallback;
   } catch {
     return fallback;
   }
@@ -15,11 +20,63 @@ const loadLocal = (key, fallback) => {
 
 const saveLocal = (key, value) => {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    localStorage.setItem(key, serialized);
+    if (Array.isArray(value) && value.length > 0) {
+      localStorage.setItem(`${key}_bak`, serialized);
+    }
   } catch {
     // Ignora errori quota storage
   }
 };
+
+// SALVATAGGIO RIDONDANTE SU INDEXEDDB (RESISTENTE A PULIZIE CACHE ANDROID)
+const IDB_NAME = 'VolleyScoutSafeDB';
+const IDB_STORE = 'kv_store';
+
+const writeIDB = (key, value) => {
+  try {
+    if (typeof indexedDB === 'undefined') return;
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(value, key);
+    };
+  } catch {
+    // Fallback silenzioso
+  }
+};
+
+const readIDB = (key) =>
+  new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const getReq = tx.objectStore(IDB_STORE).get(key);
+        getReq.onsuccess = () => resolve(getReq.result ?? null);
+        getReq.onerror = () => resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
 
 const SKILL_EVALUATIONS = {
   BATTUTA: [
@@ -62,9 +119,28 @@ const SKILL_EVALUATIONS = {
 
 const ROTATION_ORDER = ['P1', 'P6', 'P5', 'P4', 'P3', 'P2'];
 
+const DEFAULT_GAME_STATE = {
+  currentSet: 1,
+  scoreUs: 0,
+  scoreOpp: 0,
+  phase: 'CP',
+  setsWonUs: 0,
+  setsWonOpp: 0,
+  matchPartials: {},
+  currentRotation: 'P1'
+};
+
+const EMPTY_COURT = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null };
+
 export default function App() {
-  const [view, setView] = useState('HOME');
+  const initialLiveSession = useRef(loadLocal('vsp_live_session', null)).current;
+
+  const [view, setView] = useState(() =>
+    initialLiveSession && initialLiveSession.view ? initialLiveSession.view : 'HOME'
+  );
   const [appNotice, setAppNotice] = useState(null);
+  const [confirmDialog, setConfirmDialog] = useState(null);
+  const [autoRecoveredBanner, setAutoRecoveredBanner] = useState(Boolean(initialLiveSession));
   const backupInputRef = useRef(null);
 
   // DATABASE SQUADRE & PARTITE
@@ -74,47 +150,38 @@ export default function App() {
 
   const [inProgressMatches, setInProgressMatches] = useState(() => loadLocal('vsp_in_progress', []));
   const [matchArchive, setMatchArchive] = useState(() => loadLocal('vsp_archive', []));
-  const [currentMatchId, setCurrentMatchId] = useState(null);
+  const [currentMatchId, setCurrentMatchId] = useState(() => initialLiveSession?.currentMatchId || null);
   const [isViewingArchive, setIsViewingArchive] = useState(false);
 
-  // DATI PARTITA CORRENTE
-  const [teamUsName, setTeamUsName] = useState('');
-  const [teamOppName, setTeamOppName] = useState('');
-  const [roster, setRoster] = useState([]);
+  // DATI PARTITA CORRENTE (RIPRISTINATI AUTOMATICAMENTE SE INTERROTTA)
+  const [teamUsName, setTeamUsName] = useState(() => initialLiveSession?.teamUsName || '');
+  const [teamOppName, setTeamOppName] = useState(() => initialLiveSession?.teamOppName || '');
+  const [roster, setRoster] = useState(() => initialLiveSession?.roster || []);
 
-  const [gameState, setGameState] = useState({
-    currentSet: 1,
-    scoreUs: 0,
-    scoreOpp: 0,
-    phase: 'CP',
-    setsWonUs: 0,
-    setsWonOpp: 0,
-    matchPartials: {},
-    currentRotation: 'P1'
-  });
+  const [gameState, setGameState] = useState(() => initialLiveSession?.gameState || DEFAULT_GAME_STATE);
 
-  const [court, setCourt] = useState({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null });
-  const [lastInitialCourt, setLastInitialCourt] = useState(null);
-  const [startingSetterNum, setStartingSetterNum] = useState(null);
-  const [servingFirst, setServingFirst] = useState('US');
-  const [firstSetServer, setFirstSetServer] = useState('US');
-  const [setupStep, setSetupStep] = useState('CHOICE');
+  const [court, setCourt] = useState(() => initialLiveSession?.court || EMPTY_COURT);
+  const [lastInitialCourt, setLastInitialCourt] = useState(() => initialLiveSession?.lastInitialCourt || null);
+  const [startingSetterNum, setStartingSetterNum] = useState(() => initialLiveSession?.startingSetterNum || null);
+  const [servingFirst, setServingFirst] = useState(() => initialLiveSession?.servingFirst || 'US');
+  const [firstSetServer, setFirstSetServer] = useState(() => initialLiveSession?.firstSetServer || 'US');
+  const [setupStep, setSetupStep] = useState(() => initialLiveSession?.setupStep || 'CHOICE');
   const [setupSelectedZone, setSetupSelectedZone] = useState(null);
 
   // GESTIONE CAMBI, LIBERO & TIMEOUT
-  const [subsCount, setSubsCount] = useState(0);
-  const [closedSubs, setClosedSubs] = useState([]);
-  const [liberoTracker, setLiberoTracker] = useState({ replaced: null });
-  const [recentBenchPlayers, setRecentBenchPlayers] = useState({});
-  const [timeouts, setTimeouts] = useState({ us: 0, opp: 0 });
+  const [subsCount, setSubsCount] = useState(() => initialLiveSession?.subsCount || 0);
+  const [closedSubs, setClosedSubs] = useState(() => initialLiveSession?.closedSubs || []);
+  const [liberoTracker, setLiberoTracker] = useState(() => initialLiveSession?.liberoTracker || { replaced: null });
+  const [recentBenchPlayers, setRecentBenchPlayers] = useState(() => initialLiveSession?.recentBenchPlayers || {});
+  const [timeouts, setTimeouts] = useState(() => initialLiveSession?.timeouts || { us: 0, opp: 0 });
 
   // STATISTICHE & LOG
-  const [stats, setStats] = useState([]);
-  const [rallies, setRallies] = useState([]);
+  const [stats, setStats] = useState(() => initialLiveSession?.stats || []);
+  const [rallies, setRallies] = useState(() => initialLiveSession?.rallies || []);
   const [historyStack, setHistoryStack] = useState([]);
-  const [playByPlay, setPlayByPlay] = useState([]);
-  const [lastRallySummary, setLastRallySummary] = useState([]);
-  const [ballInPlay, setBallInPlay] = useState(false);
+  const [playByPlay, setPlayByPlay] = useState(() => initialLiveSession?.playByPlay || []);
+  const [lastRallySummary, setLastRallySummary] = useState(() => initialLiveSession?.lastRallySummary || []);
+  const [ballInPlay, setBallInPlay] = useState(() => Boolean(initialLiveSession?.ballInPlay));
 
   // UI GIOCO & REPORT
   const [selectedPlayer, setSelectedPlayer] = useState(null);
@@ -128,17 +195,176 @@ export default function App() {
   const [phaseFilter, setPhaseFilter] = useState('ALL');
   const [rotationFilter, setRotationFilter] = useState('ALL');
 
-  // SINCRONIZZAZIONE LOCALE
+  // RICHIESTA STORAGE PERSISTENTE AD ANDROID + RECUPERO DA INDEXEDDB SE LOCALSTORAGE VUOTO
+  useEffect(() => {
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+
+    (async () => {
+      const idbTeams = await readIDB('vsp_teams');
+      if (Array.isArray(idbTeams) && idbTeams.length > 0) {
+        setSavedTeams((prev) => (prev.length === 0 ? idbTeams : prev));
+      }
+      const idbArchive = await readIDB('vsp_archive');
+      if (Array.isArray(idbArchive) && idbArchive.length > 0) {
+        setMatchArchive((prev) => (prev.length === 0 ? idbArchive : prev));
+      }
+      const idbInProgress = await readIDB('vsp_in_progress');
+      if (Array.isArray(idbInProgress) && idbInProgress.length > 0) {
+        setInProgressMatches((prev) => (prev.length === 0 ? idbInProgress : prev));
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!autoRecoveredBanner) return;
+    const t = setTimeout(() => setAutoRecoveredBanner(false), 4500);
+    return () => clearTimeout(t);
+  }, [autoRecoveredBanner]);
+
+  // PROTEZIONE CONTRO RICARICAMENTO / TASTO INDIETRO ACCIDENTALE DURANTE LA PARTITA
+  useEffect(() => {
+    const isMatchActive =
+      (view === 'GAME' || view === 'SETUP_COURT' || (view === 'STATS' && !isViewingArchive)) &&
+      Boolean(teamUsName);
+
+    if (!isMatchActive) return;
+
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    window.history.pushState({ matchGuard: true }, '');
+    const handlePopState = () => {
+      window.history.pushState({ matchGuard: true }, '');
+      setAppNotice({
+        title: '🛡️ Uscita Bloccata',
+        message:
+          'Una gara è attualmente in corso. Usa il pulsante "Stats / Report" in alto a destra se vuoi salvare e tornare alla Home.'
+      });
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('popstate', handlePopState);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [view, isViewingArchive, teamUsName]);
+
+  // AUTO-SAVE CONTINUO DELLA PARTITA IN CORSO AD OGNI SINGOLO EVENTO
+  useEffect(() => {
+    const isLiveMatch =
+      (view === 'GAME' || view === 'SETUP_COURT' || (view === 'STATS' && !isViewingArchive)) &&
+      Boolean(teamUsName);
+
+    if (!isLiveMatch) return;
+
+    const activeId = currentMatchId || Date.now();
+    if (!currentMatchId) {
+      setCurrentMatchId(activeId);
+    }
+
+    const savedAt = new Date().toLocaleString('it-IT', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+
+    const livePayload = {
+      id: activeId,
+      currentMatchId: activeId,
+      view,
+      setupStep,
+      updatedAt: Date.now(),
+      savedAt,
+      teamUsName,
+      teamOppName,
+      roster,
+      gameState,
+      court,
+      servingFirst,
+      firstSetServer,
+      lastInitialCourt: lastInitialCourt || null,
+      startingSetterNum: startingSetterNum || null,
+      subsCount,
+      closedSubs,
+      liberoTracker,
+      recentBenchPlayers,
+      timeouts,
+      stats,
+      rallies,
+      playByPlay,
+      lastRallySummary,
+      ballInPlay
+    };
+
+    saveLocal('vsp_live_session', livePayload);
+    writeIDB('vsp_live_session', livePayload);
+
+    setInProgressMatches((prev) => {
+      const idx = prev.findIndex((m) => m.id === activeId);
+      if (idx >= 0) {
+        const updated = [...prev];
+        updated[idx] = livePayload;
+        return updated;
+      }
+      return [livePayload, ...prev];
+    });
+  }, [
+    view,
+    setupStep,
+    isViewingArchive,
+    currentMatchId,
+    teamUsName,
+    teamOppName,
+    roster,
+    gameState,
+    court,
+    servingFirst,
+    firstSetServer,
+    lastInitialCourt,
+    startingSetterNum,
+    subsCount,
+    closedSubs,
+    liberoTracker,
+    recentBenchPlayers,
+    timeouts,
+    stats,
+    rallies,
+    playByPlay,
+    lastRallySummary,
+    ballInPlay
+  ]);
+
+  const clearLiveSession = () => {
+    try {
+      localStorage.removeItem('vsp_live_session');
+    } catch {
+      // Ignora
+    }
+    writeIDB('vsp_live_session', null);
+  };
+
+  // SINCRONIZZAZIONE LOCALE + INDEXEDDB
   useEffect(() => {
     saveLocal('vsp_teams', savedTeams);
+    writeIDB('vsp_teams', savedTeams);
   }, [savedTeams]);
 
   useEffect(() => {
     saveLocal('vsp_in_progress', inProgressMatches);
+    writeIDB('vsp_in_progress', inProgressMatches);
   }, [inProgressMatches]);
 
   useEffect(() => {
     saveLocal('vsp_archive', matchArchive);
+    writeIDB('vsp_archive', matchArchive);
   }, [matchArchive]);
 
   // ESPORTA & IMPORTA BACKUP COMPLETO
@@ -202,7 +428,7 @@ export default function App() {
     return p.name || '';
   };
 
-  // PERSISTENZA SQUADRE & PARTITE
+  // PERSISTENZA SQUADRE & PARTITE (CON CONFERMA ELIMINAZIONE)
   const saveTeamToStorage = (teamObj) => {
     const cleanTeam = JSON.parse(JSON.stringify(teamObj));
     setSavedTeams((prev) => {
@@ -216,16 +442,48 @@ export default function App() {
     });
   };
 
-  const deleteTeamFromStorage = (teamId) => {
-    setSavedTeams((prev) => prev.filter((x) => x.id !== teamId));
+  const deleteTeamFromStorage = (teamId, teamName) => {
+    setConfirmDialog({
+      title: 'Elimina Squadra',
+      message: `Vuoi eliminare definitivamente la squadra "${teamName}"?`,
+      onConfirm: () => {
+        setSavedTeams((prev) => prev.filter((x) => x.id !== teamId));
+        setConfirmDialog(null);
+      }
+    });
   };
 
-  const deleteInProgressMatch = (matchId) => {
-    setInProgressMatches((prev) => prev.filter((item) => item.id !== matchId));
+  const deleteInProgressMatch = (matchId, label) => {
+    setConfirmDialog({
+      title: 'Elimina Gara Sospesa',
+      message: `Vuoi eliminare definitivamente la gara in corso "${label}"?`,
+      onConfirm: () => {
+        setInProgressMatches((prev) => prev.filter((item) => item.id !== matchId));
+        if (currentMatchId === matchId) clearLiveSession();
+        setConfirmDialog(null);
+      }
+    });
   };
 
-  const deleteArchivedMatch = (matchId) => {
-    setMatchArchive((prev) => prev.filter((item) => item.id !== matchId));
+  const deleteArchivedMatch = (matchId, label) => {
+    setConfirmDialog({
+      title: 'Elimina Gara dall’Archivio',
+      message: `Sei sicuro di voler eliminare definitivamente "${label}" dall’archivio? L’operazione non è reversibile.`,
+      onConfirm: () => {
+        setMatchArchive((prev) => {
+          const updated = prev.filter((item) => item.id !== matchId);
+          if (updated.length === 0) {
+            try {
+              localStorage.removeItem('vsp_archive_bak');
+            } catch {
+              // Ignora
+            }
+          }
+          return updated;
+        });
+        setConfirmDialog(null);
+      }
+    });
   };
 
   const saveInProgressMatch = () => {
@@ -275,6 +533,7 @@ export default function App() {
       return [inProgressData, ...prev];
     });
 
+    clearLiveSession();
     resetGame();
     setView('HOME');
   };
@@ -286,7 +545,7 @@ export default function App() {
     setTeamOppName(m.teamOppName || '');
     setRoster(m.roster || []);
     setGameState(m.gameState);
-    setCourt(m.court || { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null });
+    setCourt(m.court || EMPTY_COURT);
     setServingFirst(m.servingFirst || 'US');
     setFirstSetServer(m.firstSetServer || m.servingFirst || 'US');
     setLastInitialCourt(m.lastInitialCourt || null);
@@ -336,6 +595,7 @@ export default function App() {
       setInProgressMatches((prev) => prev.filter((m) => m.id !== currentMatchId));
     }
 
+    clearLiveSession();
     resetGame();
     setView('HOME');
   };
@@ -344,17 +604,8 @@ export default function App() {
   const resetGame = () => {
     setCurrentMatchId(null);
     setIsViewingArchive(false);
-    setGameState({
-      currentSet: 1,
-      scoreUs: 0,
-      scoreOpp: 0,
-      phase: 'CP',
-      setsWonUs: 0,
-      setsWonOpp: 0,
-      matchPartials: {},
-      currentRotation: 'P1'
-    });
-    setCourt({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null });
+    setGameState(DEFAULT_GAME_STATE);
+    setCourt(EMPTY_COURT);
     setLastInitialCourt(null);
     setStartingSetterNum(null);
     setSubsCount(0);
@@ -863,7 +1114,7 @@ export default function App() {
     if (lastInitialCourt) {
       setCourt(JSON.parse(JSON.stringify(lastInitialCourt)));
     } else {
-      setCourt({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null });
+      setCourt(EMPTY_COURT);
     }
 
     setServingFirst(autoServer);
@@ -890,7 +1141,7 @@ export default function App() {
       <div className="text-center mb-2">
         <h1 className="text-4xl md:text-5xl font-black text-blue-400">Volleyball Scout Pro</h1>
         <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-slate-800 border border-slate-700">
-          <span className="text-emerald-300">💾 Salvataggio automatico locale (Offline Ready)</span>
+          <span className="text-emerald-300">🛡️ Auto-Save Istantaneo + Offline Completo</span>
         </div>
       </div>
 
@@ -952,7 +1203,7 @@ export default function App() {
                     ▶️ Riprendi
                   </button>
                   <button
-                    onClick={() => deleteInProgressMatch(m.id)}
+                    onClick={() => deleteInProgressMatch(m.id, `${m.teamUsName} vs ${m.teamOppName}`)}
                     className="bg-slate-700 hover:bg-red-700 text-gray-300 hover:text-white px-3 py-2.5 rounded-xl font-bold text-sm transition-colors"
                     title="Elimina gara salvata"
                   >
@@ -1173,7 +1424,7 @@ export default function App() {
                     Modifica Roster
                   </button>
                   <button
-                    onClick={() => deleteTeamFromStorage(t.id)}
+                    onClick={() => deleteTeamFromStorage(t.id, t.name)}
                     className="bg-red-600 hover:bg-red-500 px-4 py-2.5 rounded font-bold"
                   >
                     Elimina
@@ -1337,6 +1588,7 @@ export default function App() {
                 });
                 return;
               }
+              clearLiveSession();
               resetGame();
               setSetupStep('CHOICE');
               setView('SETUP_COURT');
@@ -1400,7 +1652,7 @@ export default function App() {
                   📊 Apri Report PDF
                 </button>
                 <button
-                  onClick={() => deleteArchivedMatch(m.id)}
+                  onClick={() => deleteArchivedMatch(m.id, `${m.teamUsName} vs ${m.teamOppName} (${m.date})`)}
                   className="bg-slate-700 hover:bg-red-700 text-gray-300 hover:text-white px-4 py-4 rounded-xl font-bold transition-colors"
                   title="Elimina gara dall'archivio"
                 >
@@ -1534,7 +1786,7 @@ export default function App() {
             ↻ Ruota Orario
           </button>
           <button
-            onClick={() => setCourt({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null })}
+            onClick={() => setCourt(EMPTY_COURT)}
             className="bg-red-900/60 hover:bg-red-800 px-4 py-2 rounded-lg font-bold text-sm shadow text-red-200"
           >
             🗑️ Svuota Campo
@@ -1787,6 +2039,12 @@ export default function App() {
             `
           }}
         />
+
+        {autoRecoveredBanner && (
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[160] bg-emerald-600 text-white px-4 py-2 rounded-full font-black text-xs shadow-2xl border border-emerald-300">
+            🔄 Partita ripristinata automaticamente dal salvataggio locale
+          </div>
+        )}
 
         {pointBanner && (
           <div className="fixed inset-0 z-[150] flex items-center justify-center pointer-events-none bg-black/40 backdrop-blur-[2px]">
@@ -2932,6 +3190,28 @@ export default function App() {
             >
               Ho capito
             </button>
+          </div>
+        </div>
+      )}
+      {confirmDialog && (
+        <div className="fixed inset-0 bg-black/80 z-[210] flex items-center justify-center p-4 backdrop-blur-sm">
+          <div className="bg-slate-800 border-2 border-red-500 text-white p-6 rounded-2xl max-w-md w-full shadow-2xl text-center">
+            <h3 className="text-xl font-black text-red-400 mb-3">{confirmDialog.title}</h3>
+            <p className="text-sm md:text-base text-gray-200 mb-6 leading-relaxed">{confirmDialog.message}</p>
+            <div className="flex gap-3">
+              <button
+                onClick={() => setConfirmDialog(null)}
+                className="flex-1 bg-slate-700 hover:bg-slate-600 text-white font-bold py-3 rounded-xl"
+              >
+                Annulla
+              </button>
+              <button
+                onClick={confirmDialog.onConfirm}
+                className="flex-1 bg-red-600 hover:bg-red-500 text-white font-black py-3 rounded-xl shadow-lg"
+              >
+                Elimina
+              </button>
+            </div>
           </div>
         </div>
       )}
